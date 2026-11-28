@@ -34,7 +34,9 @@ The work went in the order of the data, and every step was checked against the n
 
 **2.5 Splits by target week.** A forecast at t uses days ≤ t and is scored on t+1..t+7, so a row belongs to the split containing its whole target week. The week before each boundary is purged. One shared function (`splits.py`) is used by training and alerts.
 
-**2.6 A small, honest model.** One GBT regressor per category, pooled across games, because about 855 training rows per category can't support per-game models. A six-setting grid is searched on validation, the winner is compared with both baselines on identical rows, then refit on train + validation. The trained model is deployed even if a baseline wins validation (the plan requires genuine model deployment); `validation_winner` records which method won.
+**2.6 A small, honest model.** One GBT regressor per category, pooled across games, because about 855 training rows per category can't support per-game models. A small grid is searched on validation, the winner is compared with both baselines on identical rows, then refit on train + validation. The trained model is deployed even if a baseline wins validation (the plan requires genuine model deployment); `validation_winner` records which method won.
+
+The first version (`gbt_v1`) predicted the share directly, and on validation it lost to the rolling 28-day baseline in every category. Two reasons showed up in the per-game scores. Trees can't extrapolate: Destiny 2's monetization share rose in the validation period far above anything seen in training, and a tree can only predict values within the range it was trained on. And approximating the near-linear link between the next week's share and the recent shares with a few splits adds error of its own. The current version (`gbt_v2`) therefore learns only the correction to the rolling 28-day share: `prediction = share_28d + shrinkage × GBT(target_share_next7 − share_28d)`. The baseline supplies the level, the trees model the deviation, and when the trees learn nothing the prediction falls back to the baseline. The shrinkage is chosen on validation from {0.25, 0.5, 1}; 0 is left out so a learned component is always deployed. `--target level` still trains `gbt_v1`, so both can be scored on the same test rows.
 
 **2.7 Package for serving.** The imputer goes inside each saved pipeline, so C never re-implements a transform. The manifest carries versions, feature order and types, the cutoff, and a parity file with a declared tolerance. Predictions are published only for dates on or after `training_label_end`, the same rule C's API enforces with a 503.
 
@@ -50,9 +52,12 @@ The work went in the order of the data, and every step was checked against the n
 | Split by target week, purge 7 days | Split by row date | Prevents target windows crossing splits (plan §7) |
 | `VAL_END = 2023-08-15` | 2023-08-31 | Gives about 55/22/23% of eligible origins, close to the planned 60/20/20 |
 | GBT per category, pooled across games | Per-game models; one multi-output model | Enough rows per model; one model per category is what the API loads |
+| Learn the correction to `share_28d` (`gbt_v2`) | Predict the share directly (`gbt_v1`) | Trees can't follow a level never seen in training; the correction keeps the baseline's level and falls back to it. `gbt_v1` stays reproducible for comparison |
 | Refit on train + validation for deployment | Deploy the train-only model | Uses all labeled history before test; test stays untouched |
 | Model predictions only from `training_label_end` | Predict every date | A replay must not use a model trained on its own future |
 | Test scored only with `--score-test` | Always score | Makes "look at test once" a deliberate step |
+| Alert thresholds `MIN_C7 = 10`, `MIN_LIFT = 0.05`, frozen on validation | `MIN_LIFT` 0.03, 0.08 or 0.10 | The highest lift that still alerts in all four categories; strong follow-through without many alerts (section 6.2) |
+| `MIN_N7` out of the alert grid | Keep 50 vs 100 in the grid | Eligibility already requires `n_7d >= MIN_N7`; 100 changed no validation alert |
 
 ## 3. Data flow
 
@@ -117,16 +122,16 @@ Rule versions:
 | `rules_v1` | First keyword rules | Unit examples only |
 | `rules_v2` | `perf_fps` no longer matches "fps" on its own. It needs a frame-rate context: a number ("40fps"), "fps drops", "low fps", "my fps", or "frame rate" | Spot check on the real English negatives: in many reviews "fps" names the genre (first-person shooter). The stricter rule removed 463 of 865 matches; most removed matches in a random sample were genre uses |
 
-### 4.2 `pipeline/label_eval.py` — rules vs hand labels
+### 4.2 `pipeline/label_eval.py` — hand labels: split, agreement, gold, scores
 
 | | |
 |---|---|
-| Purpose | Measure rule quality and annotator agreement; produce the committed gold file |
-| Input | Filled label-sample CSVs (1/0 in each category column; incomplete rows are skipped), `reviews_clean` for text |
-| Output | `data/staging/label_eval_<v>_<period>.csv`; `data/samples/label_errors_<v>_<period>.csv`; `data/samples/disagreements_<a>_<b>.csv`; `labels/<name>.csv` (IDs and labels only) |
-| Subcommands | `score GOLD [--period train\|later]`, `agree A B`, `export GOLD` |
+| Purpose | Split the sample between annotators, measure agreement, build the gold file, measure rule quality |
+| Input | The label sample and each annotator's filled file. A row counts as labeled only when all four category cells hold 1 or 0; incomplete and blank rows are listed by review ID and never counted. `reviews_clean` supplies the text |
+| Output | `data/samples/label_sample_<seed>_<name>.csv` (split); `data/samples/label_gold_<seed>.csv` (gold, with `period` restored); `data/staging/label_eval_<v>_<period>.csv`; `data/samples/label_errors_<v>_<period>.csv`; `data/samples/disagreements_<a>_<b>.csv`; `labels/<name>.csv` (IDs and labels only) |
+| Subcommands | `split SAMPLE --people ... [--out-dir] [--force]` (never overwrites without `--force`; every sample review is primary exactly once), `agree A B`, `gold SAMPLE FILES... [--out] [--partial] [--force]` (stops while a primary row is unfinished; `--partial` writes a separate `_partial` preview and can never target the official gold file; existing outputs need `--force`; the sample and inputs are never overwritten; files are written atomically), `score GOLD [--period train\|later]` (refuses a missing or invalid `period`), `export GOLD` |
 | Command | `make label-eval GOLD=... [PERIOD=later]` |
-| Tests | `tests/test_label_eval.py`: partial files, invalid cells, spreadsheet byte-order mark, metrics and kappa by hand, rules scored on their own examples |
+| Tests | `tests/test_label_eval.py`: complete, incomplete and blank rows, invalid cells, spreadsheet byte-order mark, metrics and kappa by hand, F1 of 0, split with a remainder and bad names, no overwriting, gold refusing unfinished rows, partial previews kept apart from the official gold, invalid periods, rules scored on their own examples |
 
 ### 4.3 `pipeline/splits.py` — chronological splits
 
@@ -148,7 +153,7 @@ The first origin is 2022-12-05 because 35 days of history are needed. With five 
 |---|---|
 | Purpose | Count alerts, choose thresholds on validation, and test whether alerts are followed by a raised share |
 | Input | `forecast_features` (eligible rows with a target) |
-| Output | `alert_summary.csv` (per split, game, category at configured thresholds); `alert_sensitivity.csv` (validation, grid of `MIN_LIFT` {0.03, 0.05, 0.08, 0.10} × `MIN_C7` {5, 10, 20} × `MIN_N7` {50, 100}) |
+| Output | `alert_summary.csv` (per split, game, category at configured thresholds); `alert_sensitivity.csv` (validation, grid of `MIN_LIFT` {0.03, 0.05, 0.08, 0.10} × `MIN_C7` {5, 10, 20}) |
 | Command | `make alerts [TEST=1]` (test only once thresholds are frozen) |
 | Tests | `tests/test_alerts.py`: counts equal `observed_status == emerging` from A's baselines, measures by hand, grid contains the configured rule, test excluded by default |
 
@@ -158,9 +163,9 @@ The first origin is 2022-12-05 because 35 days of history are needed. With five 
 |---|---|
 | Purpose | Fit, select, compare, refit, export and log the seven-day share model |
 | Input | `forecast_features` and `feature_manifest.json` for one `label_version` |
-| Model | Per category: `Imputer(median)` → `VectorAssembler` → `GBTRegressor`; grid `maxDepth` {2, 3, 4} × `maxIter` {20, 50}, `stepSize` 0.1, seed 226 |
+| Model | Per category: `Imputer(median)` → `VectorAssembler` → `GBTRegressor` on `target_share_next7 − share_28d` → `SQLTransformer` writing `prediction = share_28d + shrinkage × correction`. Grid `maxDepth` {2, 3, 4} × `maxIter` {20, 50} × shrinkage {0.25, 0.5, 1}, `stepSize` 0.1, seed 226. `--target level` trains `gbt_v1` (direct share) for comparison |
 | Output | `model/<category>/`, `model_manifest.json`, `model_predictions/`, `model_parity.csv`, `model_scores.csv`, `model_row_counts.csv`, `model_errors.csv`, `model_feature_importance.csv`, `model_card.md`; MLflow run in `mlruns/` |
-| Command | `make train [LABEL_VERSION=...] [TEST=1]`, `make mlflow-ui` |
+| Command | `make train [LABEL_VERSION=...] [TEST=1]`, `make mlflow-ui`; comparison: `python -m pipeline.train --target level --out-dir data/staging/compare_gbt_v1` |
 | Tests | `tests/test_train.py`: split boundaries, no crossing target weeks, manifest = API contract, identical scoring rows, exclusions add up, errors and card, cutoff-safe predictions, bundle checks, parity, MLflow runs, C's API end to end |
 
 MLflow layout: one parent run per training (versions, splits, grid, commit; validation MAE per category and method; macro MAE; all output files and the models as artifacts), and one nested run per category × grid setting (`val_mae_pp`).
@@ -169,7 +174,7 @@ MLflow layout: one parent run per training (versions, splits, grid, commit; vali
 
 | File | Change | Reviewer |
 |---|---|---|
-| `pipeline/config.py` | `LABEL_VERSION = "rules_v2"`, `VAL_END = "2023-08-15"`, `MODEL_VERSION = "gbt_v1"` | A |
+| `pipeline/config.py` | `LABEL_VERSION = "rules_v2"`, `VAL_END = "2023-08-15"`, `MODEL_VERSION = "gbt_v2"` | A |
 | `pipeline/checks.py` | Checks for `review_labels` (categories, evidence, only English negatives), `model_predictions` (incl. no prediction before `training_label_end`) and the model bundle (format, feature order, versions match `feature_manifest.json`, model folders present, predictions from this model); publishes `model/` and B's CSV/markdown outputs | A |
 | `pipeline/run.py` | `--label-version` without `--labels` runs `labels` before `daily` and logs it to the scale log | A |
 | `Makefile`, `README.md` | `labels`, `label-eval`, `alerts`, `train`, `mlflow-ui`; README sections for labels and the model | A |
@@ -192,12 +197,13 @@ Directory layout inside a publication: `model_manifest.json` at the root, models
 | Field | Meaning | Checked by |
 |---|---|---|
 | `format` | `"spark_pipeline"` | C `Publication`, `checks` |
-| `model_version` | `gbt_v1`; also `method_version` of model rows | C response |
+| `model_version` | `gbt_v2`; also `method_version` of model rows | C response |
+| `target` | the formula the model implements (`share_28d + shrinkage * GBT(target_share_next7 - share_28d)`) | report |
 | `training_label_end`, `replay_start` | last target day seen by the deployed model; first allowed replay date | C returns 503 before it; `checks` on predictions |
 | `feature_version`, `label_version`, `snapshot_id` | must equal `feature_manifest.json` | C `Publication`, `checks` |
 | `features`, `feature_types` | ordered names and Spark types | C builds the input row from them |
 | `prediction_column`, `prediction_clip` | `prediction`, [0, 1] | C clips |
-| `categories.<c>` | `path`, chosen `params`, `fit_rows`, `val_mae_pp` per method, `validation_winner` | C loads `path` |
+| `categories.<c>` | `path`, chosen `params` and `shrinkage`, `fit_rows`, `val_mae_pp` per method, `validation_winner` | C loads `path` |
 | `validation_winner` | best method per category on validation | C may enable `best_validation` |
 | `parity` | `model_parity.csv` and tolerance 1e-9 | C's parity check |
 | `seed`, `mlflow_run_id`, `code`, `cohort_*`, `splits`, `created_at` | reproducibility | report |
@@ -208,11 +214,34 @@ Directory layout inside a publication: `model_manifest.json` at the root, models
 
 ### 6.1 Labels
 
-Per category on hand-labeled reviews: support (gold positives), predicted, TP, FP, FN, precision = TP/(TP+FP), recall = TP/(TP+FN), F1. Empty denominators give null, not 0. The `any` row compares "at least one category" against unclassified. The `train` period is for development; the `later` period is scored once, after the rules are frozen. A keyword-enriched sample, if used, is reported separately and never as a population estimate. Agreement: percent agreement and Cohen's kappa per category, on reviews both annotators labeled.
+Per category on hand-labeled reviews: support (gold positives), predicted, TP, FP, FN, precision = TP/(TP+FP), recall = TP/(TP+FN), F1 = 2TP/(2TP+FP+FN). Empty denominators give null, not 0, so F1 is 0 when there are errors but no hits and null only when the category is absent from both gold and predictions. The `any` row compares "at least one category" against unclassified. The `train` period is for development; the `later` period is scored once, after the rules are frozen. A keyword-enriched sample, if used, is reported separately and never as a population estimate. Agreement: percent agreement and Cohen's kappa per category, on reviews both annotators labeled.
 
 ### 6.2 Alerts
 
 An alert is an eligible row with `c_7d >= MIN_C7` and `lift_pp >= 100 × MIN_LIFT`. For eligible rows with a target: `next_change_pp = 100 × (target_share_next7 − share_7d)` and `stays_elevated = target_share_next7 − baseline_share >= MIN_LIFT`. Both are reported after an alert and without one. No accuracy is claimed for alerts, since there are no independent event labels; these are descriptive measures.
+
+**Frozen thresholds (2026-11-28).** `MIN_C7 = 10` and `MIN_LIFT = 0.05` (5 points), chosen on the validation period only (`alert_sensitivity.csv`, `rules_v2`, 1,380 eligible rows with a target). With `MIN_C7 = 10`:
+
+| `MIN_LIFT` | 0.03 | **0.05** | 0.08 | 0.10 |
+|---|---|---|---|---|
+| Alerts | 92 | **28** | 12 | 9 |
+| Share of rows with an alert | 6.7% | **2.0%** | 0.9% | 0.7% |
+| Next week still at least `MIN_LIFT` above the old baseline, after an alert | 33% | **43%** | 83% | 78% |
+| Same, without an alert | 4.6% | **2.4%** | 0.8% | 0.7% |
+| Alerts by category (crash / performance / match_server / monetization) | 28 / 5 / 41 / 18 | **7 / 2 / 5 / 14** | 1 / 0 / 0 / 11 | 0 / 0 / 0 / 9 |
+
+Why 0.05:
+
+- It is the highest lift that still alerts in all four categories. At 0.08, 11 of 12 alerts are monetization and match_server and performance get none; at 0.10 every alert is monetization.
+- After an alert, 43% of next weeks stay elevated, against 2.4% without one, while alerts fire on 2% of rows. At 0.03 they fire on 6.7% of rows and a third stay elevated.
+- `MIN_C7` barely matters at this lift (30, 28 and 27 alerts for 5, 10 and 20), so 10 stays as a floor against tiny counts.
+- "Stays elevated" uses the same threshold as the alert, so the 0.08 and 0.10 columns measure a stricter outcome; read across the row with that in mind.
+
+What the alerts don't do: they flag about 27% of the rows whose next week ends up at least 5 points above the baseline (12 of about 45), because many rises begin inside the week being forecast. After an alert the share also falls back 3.7 points on average, so part of each spike is noise.
+
+`MIN_N7` left the grid because eligibility already requires `n_7d >= MIN_N7` (50); a stricter 100 changed no validation alert. It remains the eligibility floor.
+
+These are validation numbers. The test period is scored once with these values (`make alerts TEST=1`), after the methodology freeze.
 
 ### 6.3 Forecasts
 
@@ -253,13 +282,16 @@ STEAMPULSE_DATA_DIR=data/published ...          # C's API (application/README.md
 
 # Labels
 make label-sample APPS="1172470 1517290 1811260 1085660 359550"
+python -m pipeline.label_eval split data/samples/label_sample_226.csv --people yifan isabella yunseo
 python -m pipeline.label_eval agree data/samples/label_sample_226_<a>.csv data/samples/label_sample_226_<b>.csv
+python -m pipeline.label_eval gold data/samples/label_sample_226.csv data/samples/label_sample_226_*.csv
 make label-eval GOLD=data/samples/label_gold_226.csv
 python -m pipeline.label_eval export data/samples/label_gold_226.csv
 
 # Once, at the end, after every choice is frozen
 make label-eval GOLD=data/samples/label_gold_226.csv PERIOD=later
 make alerts TEST=1 && make train TEST=1
+python -m pipeline.train --target level --score-test --out-dir data/staging/compare_gbt_v1   # gbt_v1 on the same rows
 ```
 
 Every output is tied to `snapshot_id`, `cohort_version`, `label_version`, `feature_version`, `model_version`, the git commit and the MLflow run ID. Reruns with the same versions replace their partitions instead of appending.
@@ -276,7 +308,7 @@ Every output is tied to `snapshot_id`, `cohort_version`, `label_version`, `featu
 | 300 dev + 150 held-out, ≥20% double-labeled | Plan §4 | `label_sample.py` (A), guide (30%), `label_eval.py` | Tooling done; labeling pending |
 | Versioned rules with evidence | Plan §4 | `labels.py` | Done |
 | Per-category P/R/F1/support, coverage, disagreement examples | Plan §4, §14 | `label_eval.py`, `label_coverage_*.csv` | Tooling done |
-| Thresholds tuned on validation, then frozen | Plan §5 | `alert_sensitivity.csv` | Tooling done |
+| Thresholds tuned on validation, then frozen | Plan §5 | `alert_sensitivity.csv`, `config.py`, section 6.2 | Done: frozen 2026-11-28 |
 | Alert counts and sensitivity | Plan §7 | `alerts.py` | Done |
 | GBT per category, pooled; small validation search | Plan §6 | `train.py` | Done |
 | Both baselines on identical chronological rows | Plan §6, §7, §14 | `model_scores.csv` | Done |
@@ -296,9 +328,9 @@ Every output is tied to `snapshot_id`, `cohort_version`, `label_version`, `featu
 | Test file | Tests | Covers |
 |---|---|---|
 | `tests/test_labels.py` | 34 | rules, negation, schema, coverage, handoff to `aggregate`, label checks |
-| `tests/test_label_eval.py` | 6 | reading hand labels, metrics, kappa, error lists |
-| `tests/test_train.py` | 11 | splits, bundle, scores, exclusions, card, checks, parity, MLflow, C's API (skips without `application/`) |
-| `tests/test_alerts.py` | 4 | consistency with `observed_status`, measures, grid |
+| `tests/test_label_eval.py` | 20 | reading hand labels, metrics, kappa, error lists, split and gold, file safety (official gold, inputs, existing outputs), periods |
+| `tests/test_train.py` | 13 | splits, bundle, scores, exclusions, card, checks, parity, residual add-back, `gbt_v1` reproduction, MLflow, C's API (skips without `application/`) |
+| `tests/test_alerts.py` | 6 | consistency with `observed_status`, measures, grid, frozen thresholds in the grid, N7 already met by eligibility |
 
 The full suite (A's tests included) passes. Beyond the unit tests, a synthetic year (two games, about 65,000 reviews) was run through every command (labels → aggregate → features → baselines → alerts → train → checks → publish), all checks passed, and C's API served the bundle: health reported the model, all three methods responded, dates before the cutoff returned 503, evidence excerpts were returned, and API predictions matched `model_parity.csv` exactly. Synthetic numbers are not results and aren't reported.
 
