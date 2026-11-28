@@ -56,6 +56,8 @@ The first version (`gbt_v1`) predicted the share directly, and on validation it 
 | Refit on train + validation for deployment | Deploy the train-only model | Uses all labeled history before test; test stays untouched |
 | Model predictions only from `training_label_end` | Predict every date | A replay must not use a model trained on its own future |
 | Test scored only with `--score-test` | Always score | Makes "look at test once" a deliberate step |
+| Alert thresholds `MIN_C7 = 10`, `MIN_LIFT = 0.05`, frozen on validation | `MIN_LIFT` 0.03, 0.08 or 0.10 | The highest lift that still alerts in all four categories; strong follow-through without many alerts (section 6.2) |
+| `MIN_N7` out of the alert grid | Keep 50 vs 100 in the grid | Eligibility already requires `n_7d >= MIN_N7`; 100 changed no validation alert |
 
 ## 3. Data flow
 
@@ -151,7 +153,7 @@ The first origin is 2022-12-05 because 35 days of history are needed. With five 
 |---|---|
 | Purpose | Count alerts, choose thresholds on validation, and test whether alerts are followed by a raised share |
 | Input | `forecast_features` (eligible rows with a target) |
-| Output | `alert_summary.csv` (per split, game, category at configured thresholds); `alert_sensitivity.csv` (validation, grid of `MIN_LIFT` {0.03, 0.05, 0.08, 0.10} × `MIN_C7` {5, 10, 20} × `MIN_N7` {50, 100}) |
+| Output | `alert_summary.csv` (per split, game, category at configured thresholds); `alert_sensitivity.csv` (validation, grid of `MIN_LIFT` {0.03, 0.05, 0.08, 0.10} × `MIN_C7` {5, 10, 20}) |
 | Command | `make alerts [TEST=1]` (test only once thresholds are frozen) |
 | Tests | `tests/test_alerts.py`: counts equal `observed_status == emerging` from A's baselines, measures by hand, grid contains the configured rule, test excluded by default |
 
@@ -218,6 +220,29 @@ Per category on hand-labeled reviews: support (gold positives), predicted, TP, F
 
 An alert is an eligible row with `c_7d >= MIN_C7` and `lift_pp >= 100 × MIN_LIFT`. For eligible rows with a target: `next_change_pp = 100 × (target_share_next7 − share_7d)` and `stays_elevated = target_share_next7 − baseline_share >= MIN_LIFT`. Both are reported after an alert and without one. No accuracy is claimed for alerts, since there are no independent event labels; these are descriptive measures.
 
+**Frozen thresholds (2026-11-28).** `MIN_C7 = 10` and `MIN_LIFT = 0.05` (5 points), chosen on the validation period only (`alert_sensitivity.csv`, `rules_v2`, 1,380 eligible rows with a target). With `MIN_C7 = 10`:
+
+| `MIN_LIFT` | 0.03 | **0.05** | 0.08 | 0.10 |
+|---|---|---|---|---|
+| Alerts | 92 | **28** | 12 | 9 |
+| Share of rows with an alert | 6.7% | **2.0%** | 0.9% | 0.7% |
+| Next week still at least `MIN_LIFT` above the old baseline, after an alert | 33% | **43%** | 83% | 78% |
+| Same, without an alert | 4.6% | **2.4%** | 0.8% | 0.7% |
+| Alerts by category (crash / performance / match_server / monetization) | 28 / 5 / 41 / 18 | **7 / 2 / 5 / 14** | 1 / 0 / 0 / 11 | 0 / 0 / 0 / 9 |
+
+Why 0.05:
+
+- It is the highest lift that still alerts in all four categories. At 0.08, 11 of 12 alerts are monetization and match_server and performance get none; at 0.10 every alert is monetization.
+- After an alert, 43% of next weeks stay elevated, against 2.4% without one, while alerts fire on 2% of rows. At 0.03 they fire on 6.7% of rows and a third stay elevated.
+- `MIN_C7` barely matters at this lift (30, 28 and 27 alerts for 5, 10 and 20), so 10 stays as a floor against tiny counts.
+- "Stays elevated" uses the same threshold as the alert, so the 0.08 and 0.10 columns measure a stricter outcome; read across the row with that in mind.
+
+What the alerts don't do: they flag about 27% of the rows whose next week ends up at least 5 points above the baseline (12 of about 45), because many rises begin inside the week being forecast. After an alert the share also falls back 3.7 points on average, so part of each spike is noise.
+
+`MIN_N7` left the grid because eligibility already requires `n_7d >= MIN_N7` (50); a stricter 100 changed no validation alert. It remains the eligibility floor.
+
+These are validation numbers. The test period is scored once with these values (`make alerts TEST=1`), after the methodology freeze.
+
 ### 6.3 Forecasts
 
 - Error: absolute error in percentage points, `100 × |clip(pred, 0, 1) − target_share_next7|`, for the model and both baselines (persistence = `share_7d`, rolling-28 = `share_28d`).
@@ -283,7 +308,7 @@ Every output is tied to `snapshot_id`, `cohort_version`, `label_version`, `featu
 | 300 dev + 150 held-out, ≥20% double-labeled | Plan §4 | `label_sample.py` (A), guide (30%), `label_eval.py` | Tooling done; labeling pending |
 | Versioned rules with evidence | Plan §4 | `labels.py` | Done |
 | Per-category P/R/F1/support, coverage, disagreement examples | Plan §4, §14 | `label_eval.py`, `label_coverage_*.csv` | Tooling done |
-| Thresholds tuned on validation, then frozen | Plan §5 | `alert_sensitivity.csv` | Tooling done |
+| Thresholds tuned on validation, then frozen | Plan §5 | `alert_sensitivity.csv`, `config.py`, section 6.2 | Done: frozen 2026-11-28 |
 | Alert counts and sensitivity | Plan §7 | `alerts.py` | Done |
 | GBT per category, pooled; small validation search | Plan §6 | `train.py` | Done |
 | Both baselines on identical chronological rows | Plan §6, §7, §14 | `model_scores.csv` | Done |
@@ -305,7 +330,7 @@ Every output is tied to `snapshot_id`, `cohort_version`, `label_version`, `featu
 | `tests/test_labels.py` | 34 | rules, negation, schema, coverage, handoff to `aggregate`, label checks |
 | `tests/test_label_eval.py` | 20 | reading hand labels, metrics, kappa, error lists, split and gold, file safety (official gold, inputs, existing outputs), periods |
 | `tests/test_train.py` | 13 | splits, bundle, scores, exclusions, card, checks, parity, residual add-back, `gbt_v1` reproduction, MLflow, C's API (skips without `application/`) |
-| `tests/test_alerts.py` | 4 | consistency with `observed_status`, measures, grid |
+| `tests/test_alerts.py` | 6 | consistency with `observed_status`, measures, grid, frozen thresholds in the grid, N7 already met by eligibility |
 
 The full suite (A's tests included) passes. Beyond the unit tests, a synthetic year (two games, about 65,000 reviews) was run through every command (labels → aggregate → features → baselines → alerts → train → checks → publish), all checks passed, and C's API served the bundle: health reported the model, all three methods responded, dates before the cutoff returned 503, evidence excerpts were returned, and API predictions matched `model_parity.csv` exactly. Synthetic numbers are not results and aren't reported.
 

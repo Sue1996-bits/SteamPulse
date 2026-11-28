@@ -44,15 +44,26 @@ def test_measures_by_hand():
 
 def test_sensitivity_grid_contains_the_configured_rule(df):
     sens = alerts.sensitivity(df)
-    n_settings = len(alerts.GRID["min_lift"]) * len(alerts.GRID["min_c7"]) * len(alerts.GRID["min_n7"])
+    n_settings = len(alerts.GRID["min_lift"]) * len(alerts.GRID["min_c7"])
     assert len(sens) == n_settings * (len(config.CATEGORIES) + 1)
     assert set(sens.split) == {"validation"}
     configured = sens[sens.configured & (sens.category == "all")]
     summ = alerts.summary(df, ["validation"])
     assert configured.alerts.iloc[0] == summ[summ.app_id == "all"].alerts.sum()
-    loose = sens[(sens.category == "all") & (sens.min_lift == 0.03) & (sens.min_c7 == 5) & (sens.min_n7 == config.MIN_N7)]
-    strict = sens[(sens.category == "all") & (sens.min_lift == 0.10) & (sens.min_c7 == 20) & (sens.min_n7 == 100)]
+    loose = sens[(sens.category == "all") & (sens.min_lift == 0.03) & (sens.min_c7 == 5)]
+    strict = sens[(sens.category == "all") & (sens.min_lift == 0.10) & (sens.min_c7 == 20)]
     assert loose.alerts.iloc[0] >= configured.alerts.iloc[0] >= strict.alerts.iloc[0]
+
+
+def test_frozen_thresholds_are_in_the_grid_and_n7_is_not():
+    """The frozen values must be one of the validated settings; MIN_N7 belongs to eligibility, not to the grid."""
+    assert config.MIN_LIFT in alerts.GRID["min_lift"] and config.MIN_C7 in alerts.GRID["min_c7"]
+    assert set(alerts.GRID) == {"min_lift", "min_c7"}
+
+
+def test_eligible_rows_already_meet_the_n7_floor(df):
+    """Why MIN_N7 left the grid: usable() keeps eligible rows only, so a separate N7 filter would change nothing."""
+    assert (df.n_7d >= config.MIN_N7).all()
 
 
 def test_summary_leaves_test_out_by_default(df):
