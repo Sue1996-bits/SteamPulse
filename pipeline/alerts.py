@@ -18,9 +18,14 @@ raised share" can be told apart from "shares are often raised".
 
 Writes to data/staging/:
   alert_summary.csv      per split, game and category at the configured thresholds
-  alert_sensitivity.csv  validation only: the same measures over a grid of MIN_LIFT,
-                         MIN_C7 and a stricter MIN_N7. Tune on this file, then freeze
-                         the thresholds in config.py before looking at test.
+  alert_sensitivity.csv  validation only: the same measures over a grid of MIN_LIFT
+                         and MIN_C7. The thresholds in config.py were frozen on this
+                         file (docs/analysis_ml.md, section 6.2); test is scored once,
+                         with --include-test.
+
+MIN_N7 is not a grid setting. It is part of eligibility (features.py), so every
+row here already has n_7d >= MIN_N7; on validation, a stricter MIN_N7 of 100 changed
+no alert.
 """
 import argparse
 from itertools import product
@@ -36,7 +41,7 @@ from pipeline.splits import split_col, usable
 
 SUMMARY_PATH = config.STAGING_DIR / "alert_summary.csv"
 SENSITIVITY_PATH = config.STAGING_DIR / "alert_sensitivity.csv"
-GRID = {"min_lift": [0.03, 0.05, 0.08, 0.10], "min_c7": [5, 10, 20], "min_n7": [config.MIN_N7, 100]}
+GRID = {"min_lift": [0.03, 0.05, 0.08, 0.10], "min_c7": [5, 10, 20]}
 COLS = ["app_id", "as_of_date", "category", "split", "c_7d", "n_7d", "lift_pp", "share_7d",
         "baseline_share", config.LABEL_COL]
 
@@ -49,10 +54,9 @@ def followed(feats: DataFrame) -> pd.DataFrame:
     return df
 
 
-def is_alert(df: pd.DataFrame, min_lift: float = config.MIN_LIFT, min_c7: int = config.MIN_C7,
-             min_n7: int = config.MIN_N7) -> pd.Series:
-    """Same rule as baselines.observed_status (eligibility is already applied), plus an optional stricter N7."""
-    return (df.c_7d >= min_c7) & (df.lift_pp >= 100 * min_lift) & (df.n_7d >= min_n7)
+def is_alert(df: pd.DataFrame, min_lift: float = config.MIN_LIFT, min_c7: int = config.MIN_C7) -> pd.Series:
+    """Same rule as baselines.observed_status. Eligibility (n_7d >= MIN_N7, baseline >= MIN_N28) is already applied."""
+    return (df.c_7d >= min_c7) & (df.lift_pp >= 100 * min_lift)
 
 
 def measures(df: pd.DataFrame, alert: pd.Series, min_lift: float) -> dict:
@@ -82,11 +86,11 @@ def summary(df: pd.DataFrame, splits: list[str]) -> pd.DataFrame:
 def sensitivity(df: pd.DataFrame, split: str = "validation") -> pd.DataFrame:
     df = df[df.split == split]
     rows = []
-    for min_lift, min_c7, min_n7 in product(GRID["min_lift"], GRID["min_c7"], GRID["min_n7"]):
+    for min_lift, min_c7 in product(GRID["min_lift"], GRID["min_c7"]):
         for category, g in [("all", df), *df.groupby("category")]:
-            rows.append(dict(split=split, min_lift=min_lift, min_c7=min_c7, min_n7=min_n7, category=category,
-                             configured=(min_lift, min_c7, min_n7) == (config.MIN_LIFT, config.MIN_C7, config.MIN_N7),
-                             **measures(g, is_alert(g, min_lift, min_c7, min_n7), min_lift)))
+            rows.append(dict(split=split, min_lift=min_lift, min_c7=min_c7, category=category,
+                             configured=(min_lift, min_c7) == (config.MIN_LIFT, config.MIN_C7),
+                             **measures(g, is_alert(g, min_lift, min_c7), min_lift)))
     return pd.DataFrame(rows)
 
 
@@ -103,7 +107,7 @@ def main(label_version: str, include_test: bool) -> None:
     sens.assign(label_version=label_version).to_csv(SENSITIVITY_PATH, index=False)
 
     with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
-        print(f"Alerts at MIN_LIFT={config.MIN_LIFT}, MIN_C7={config.MIN_C7}, MIN_N7={config.MIN_N7} (all games):")
+        print(f"Alerts at MIN_LIFT={config.MIN_LIFT}, MIN_C7={config.MIN_C7} (all games):")
         print(summ[summ.app_id == "all"].drop(columns="app_id").to_string(index=False))
         print("\nValidation sensitivity, all categories:")
         print(sens[sens.category == "all"].drop(columns=["split", "category"]).to_string(index=False))

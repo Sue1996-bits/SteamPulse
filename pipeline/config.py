@@ -57,7 +57,9 @@ LABEL_VERSION = "rules_v2"  # rules in pipeline/labels.py; bump on any rule chan
 FEATURE_VERSION = "v1"
 MODEL_VERSION = "gbt_v2"  # pipeline/train.py: residual over share_28d; bump when the model design changes
 
-# Detection and forecast thresholds. Provisional: tune on validation only, freeze by Nov 22.
+# Detection and forecast thresholds. MIN_N7 and MIN_N28 define eligibility; MIN_C7 and MIN_LIFT
+# define an alert. Frozen on validation on 2026-11-28 (docs/analysis_ml.md, section 6.2); don't change
+# them after looking at the test period.
 HISTORY_DAYS = 35
 MIN_N7 = 50
 MIN_N28 = 100
