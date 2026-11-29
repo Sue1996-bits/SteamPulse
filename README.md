@@ -98,6 +98,27 @@ make manifest   # writes data/published/manifest.json
 ```
 
 The manifest is generated, never hand-edited. It records the dataset snapshot, cohort/label/feature versions, code commit, `uv.lock` hash, runtime versions, and row/file counts for every published table.
+
+### 5. Reproduce the final bundle
+
+The final bundle comes from a fresh clone of `main`, in this order. The games are already fixed in `pipeline/config.py`, so `make profile` and `make select-games` aren't needed here.
+
+```bash
+make setup && make test
+make download                                  # skip if data/raw/ already holds the snapshot (see below)
+make pipeline LABEL_VERSION=rules_v2 LOG=1     # clean -> labels -> daily -> features -> baselines -> checks
+make alerts LABEL_VERSION=rules_v2             # alert counts and threshold sensitivity (validation only)
+make train LABEL_VERSION=rules_v2              # gbt_v2, MLflow run, model bundle
+make publish                                   # 58 checks, then data/published/ with manifest.json
+```
+
+- Don't add `TEST=1` to `make alerts` or `make train` here. The test period is scored once, after the methodology freeze.
+- `make publish` comes last, so the bundle includes the model and the alert files. `make pipeline ... PUBLISH=1` alone publishes before training.
+- `LOG=1` adds rows to `docs/scale_log.md`, so the code counts as changed and the manifest records `dirty: true`. To keep it clean, run `git stash` before `make alerts` and `git stash pop` after `make publish`.
+- To reuse a snapshot you've already downloaded in another clone, link it instead of downloading 22 GB again: `mkdir -p data && ln -s /path/to/other/clone/data/raw data/raw`. Both point to the same pinned snapshot.
+
+On a MacBook Air (Spark `local[8]`, 8 GB driver memory), the whole sequence takes about two minutes after setup: pipeline 33 s, alerts 4 s, train 74 s, publish 9 s.
+
 ## Pipeline
 
 ```mermaid
@@ -138,6 +159,10 @@ Every step reads and writes Parquet under `data/` (ignored by Git), partitioned 
 Labeling rules, alerts, splits, the model bundle and the scoring specification are described in [`docs/analysis_ml.md`](docs/analysis_ml.md); hand-labeling in [`docs/labeling_guide.md`](docs/labeling_guide.md); prior work in [`docs/related_work.md`](docs/related_work.md).
 
 How dates, the strict cohort and gap days are handled is in [`docs/temporal_policy.md`](docs/temporal_policy.md). Run sizes and timings are in [`docs/scale_log.md`](docs/scale_log.md).
+
+### Orchestration
+
+`make pipeline` is the orchestration: one command runs every step in order, each step overwrites its own output, so a rerun gives the same tables, and nothing is published unless every quality check passes. Reproducibility comes from the pinned dataset snapshot, `uv.lock`, the generated manifests (`manifest.json`, `feature_manifest.json`, `model_manifest.json`) and the MLflow run for each model. We don't use Airflow, Snowflake or dbt: this is a batch project on one fixed snapshot, so there's nothing to schedule and the tables are small enough for local Parquet. A live review feed with daily runs would be the point to add a scheduler and a warehouse.
 
 ### Data quality
 
