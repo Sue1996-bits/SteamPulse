@@ -1,0 +1,181 @@
+From 03c6f12ee859f8227d6a86d6b78f675eca634988 Mon Sep 17 00:00:00 2001
+From: Yifan Huang <yifanh09@gmail.com>
+Date: Sat, 28 Nov 2026 14:04:04 -0800
+Subject: [PATCH] Add rules_v3 as an analysis (do not merge before Dec 3)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Broader rules for the misses found on the 300 training-period hand labels,
+scored as an analysis next to rules_v2. The pipeline stays on rules_v2.
+labels.py holds one rule set, so a pipeline run on this branch would use
+rules_v3: keep it unmerged until after the presentation.
+
+crash: launch failures ("would not launch", "didn't launch", "won't start",
+"can't get it to load", "won't let me open"), error messages (error codes;
+update, install and launcher errors; DirectX errors), the "lauch" misspelling.
+performance: "optimize", "runs bad", "loading simulator".
+match_server: "machmaking", "disconected", "matches me against", reconnect
+problems, "kicks me from the game".
+monetization: "milk your wallet", premium pass, paywalls ("without buying",
+"pay through the nose", "locked behind"), "not worth a penny", AAA or full
+price, and price amounts in complaint context ("waste of 70 dollars",
+"paid $60", "a 60€ game"). A neutral price mention is still not labeled.
+
+Training period only (development, in-sample), recall v2 -> v3 (precision):
+  crash         0.43 -> 0.86 (1.00)
+  performance   0.33 -> 0.58 (0.78)
+  match_server  0.69 -> 0.83 (0.94)
+  monetization  0.39 -> 0.84 (1.00)
+  any           0.52 -> 0.84 (0.99)
+Share of the 33,713 training-period English negatives that get a label:
+18.5% -> 20.9%. The patterns were written against these misses, so the gain
+is optimistic; the later-period hand labels are scored once, after freezing.
+
+Tests: 18 new cases in test_labels.py; full suite 141 passed.
+---
+ pipeline/config.py   |  2 +-
+ pipeline/labels.py   | 46 +++++++++++++++++++++++++++++++++-----------
+ tests/test_labels.py | 21 ++++++++++++++++++++
+ 3 files changed, 57 insertions(+), 12 deletions(-)
+
+diff --git a/pipeline/config.py b/pipeline/config.py
+index 32cfe8a..937f474 100644
+--- a/pipeline/config.py
++++ b/pipeline/config.py
+@@ -53,7 +53,7 @@ CATEGORIES = ["crash", "performance", "match_server", "monetization"]
+ # Versions are tracked independently.
+ COHORT_POLICY = "strict_unedited"  # created_at == updated_at
+ COHORT_VERSION = "v1"
+-LABEL_VERSION = "rules_v2"  # rules in pipeline/labels.py; bump on any rule change
++LABEL_VERSION = "rules_v3"  # rules in pipeline/labels.py; bump on any rule change
+ FEATURE_VERSION = "v1"
+ MODEL_VERSION = "gbt_v2"  # pipeline/train.py: residual over share_28d; bump when the model design changes
+ 
+diff --git a/pipeline/labels.py b/pipeline/labels.py
+index a058f54..a4609c2 100644
+--- a/pipeline/labels.py
++++ b/pipeline/labels.py
+@@ -39,14 +39,24 @@ COVERAGE_PATH = config.STAGING_DIR / "label_coverage_{version}.csv"
+ EVIDENCE_CHARS = 120
+ 
+ # (rule_id, pattern, negatable). Patterns are Java regex (Spark rlike) on lowercase text.
++# rules_v3 adds broader launch failures, error messages, common misspellings, paywalls and
++# price complaints in context. It is scored as an analysis and is not used by the pipeline before Dec 3.
+ RULES: dict[str, list[tuple[str, str, bool]]] = {
+     "crash": [
+         ("crash_word", r"\bcrash(es|ed|ing|y)?\b", True),
+         ("crash_desktop", r"\bctd\b|\bbsod\b|\bblue ?screens?\b|\bfatal error\b", True),
+         ("crash_freeze", r"\bfreez(e|es|ing)\b|\bfroze\b|\bnot responding\b", True),
+-        ("crash_launch", r"\b(won'?t|doesn'?t|does not|can'?t|cannot|unable to|fails? to|failed to|refuses? to)"
+-                         r" (even )?(launch|boot|start up|open)\b|\b(launch|startup) (issues?|problems?|errors?)\b",
++        ("crash_launch", r"\b(won'?t|wont|will not|doesn'?t|does not|didn'?t|did not|wouldn'?t|would not|can'?t|cannot"
++                         r"|can not|unable to|fails? to|failed to|refuses? to) (even )?(launch|boot|open"
++                         r"|start( up)?(?! (a |an |the )?(match|round|lobby|queue)))\b"
++                         r"|\bwon'?t (even )?run\w*"
++                         r"|\b(can'?t|cannot|can not|unable to) get (the game|it) to (load|launch|start|open|run)\b"
++                         r"|\b(won'?t|doesn'?t|does not|didn'?t|wouldn'?t|will not) let me (even )?(open|launch|start|boot)\b"
++                         r"|\b(launch|lauch|luanch|startup|start-up) (issues?|problems?|errors?)\b",
+          False),
++        # Error messages that stop the game from running (launcher, update, install, DirectX).
++        ("crash_error", r"\berror ?codes?\b|\b(update|install(ation)?|launcher|startup) (errors?|failures?|failed|fails)\b"
++                        r"|\b(directx|dx\d*|dxgi|dxgl|d3d\w*) (errors?|crash\w*)\b", False),
+     ],
+     "performance": [
+         # "fps" alone is often the genre (first-person shooter), so it needs a frame-rate context.
+@@ -58,11 +68,11 @@ RULES: dict[str, list[tuple[str, str, bool]]] = {
+                      r"|lost|tanking|drops?|dropping|dips?|max|stable|decent|high|my) fps\b"
+                      r"|\bframe ?rates?\b|\bframes? per second\b|\bframe ?drops?\b|\bdropped frames\b", True),
+         ("perf_stutter", r"\b(micro ?)?stutter(s|ing|y)?\b|\binput lag\b", True),
+-        ("perf_optimization", r"\bun-?optimi[sz]ed\b|\boptimi[sz](ation|ed)\b", False),
++        ("perf_optimization", r"\bun-?optimi[sz]ed\b|\boptimi[sz](ation|ed|e)\b", False),
+         ("perf_bad", r"\b(bad|poor|terrible|horrible|awful|worse|worst|garbage|trash|abysmal) performance\b"
+-                     r"|\bperformance (issues?|problems?)\b|\bruns (like )?(garbage|trash|shit|crap|terribl[ey]"
++                     r"|\bperformance (issues?|problems?)\b|\bruns (like )?(bad|garbage|trash|shit|crap|terribl[ey]"
+                      r"|horribl[ey]|awful|badly|poorly)\b|\bslideshow\b", False),
+-        ("perf_loading", r"\b(long|slow|endless|infinite|insane) load(ing)?( times?| screens?)?\b"
++        ("perf_loading", r"\b(long|slow|endless|infinite|insane) load(ing)?( times?| screens?)?\b|\bloading simulator\b"
+                          r"|\bstuck (on|at|in) (the |a )?loading\b"
+                          r"|\bload(ing)? times? (is|are) (so |really |very )?(long|slow|terrible|horrible|awful)\b",
+          False),
+@@ -70,12 +80,15 @@ RULES: dict[str, list[tuple[str, str, bool]]] = {
+                            r"|\boverheat(s|ing)?\b", False),
+     ],
+     "match_server": [
+-        ("server_matchmaking", r"\bmatch ?making\b|\bsbmm\b|\bskill[- ]based match", False),
++        ("server_matchmaking", r"\bma(t?ch|tc) ?making\b|\bsbmm\b|\bskill[- ]based match"
++                               r"|\bmatch(es|ed)? (you|me|us) (with|against)\b", False),
+         ("server_queue", r"\bqueue(s|d)?\b|\bqueue times?\b|\bqueuing\b"
+                          r"|\b(can'?t|cannot|unable to) (find|get into) (a )?(match|game|lobby)\b", False),
+-        ("server_disconnect", r"\bdisconnect(s|ed|ing|ions?)?\b|\bdc(s|'?d|ed)?\b|\blost connection\b"
++        ("server_disconnect", r"\bdisconn?ect(s|ed|ing|ions?)?\b|\bdc(s|'?d|ed)?\b|\blost connection\b"
+                               r"|\bconnection (issues?|problems?|errors?)\b"
+-                              r"|\bkicked (from|out of) (the |a )?(match|game|server|lobby)\b", True),
++                              r"|\bkick(s|ed|ing)? (me |us |you )?(from|out of) (the |a )?(match|game|server|lobby)\b", True),
++        # "can't reconnect" is the complaint itself, so this one is not negatable.
++        ("server_reconnect", r"\bre-?connect\w*", False),
+         # "no servers" or "can't connect to servers" is still a server complaint, so not negatable.
+         ("server_quality", r"\bservers?\b|\bnetcode\b|\btick ?rate\b|\bhit ?reg(istration)?\b", False),
+         # Plain "lag" is read as network lag in these online games; "input lag" is performance.
+@@ -86,12 +99,23 @@ RULES: dict[str, list[tuple[str, str, bool]]] = {
+         ("money_mtx", r"\bmicro ?-?transactions?\b|\bmtx\b|\bloot ?box(es)?\b|\bgacha\b", True),
+         ("money_p2w", r"\bpay(ing)? ?(2|to) ?(win|progress)\b|\bp2w\b", True),
+         ("money_greed", r"\b(cash|money) ?grab\w*|\bcash ?cow\b|\bgreed(y|iness)?\b"
+-                        r"|\bmilk(s|ing|ed)? (the )?(players|community|customers|money|fans|us)\b", False),
+-        ("money_price", r"\bover-?priced\b|\btoo expensive\b|\bnot worth (the )?(price|money|\$)"
++                        r"|\bmilk(s|ing|ed)? (the |your )?(players|community|customers|money|fans|us|wallets?)\b", False),
++        ("money_price", r"\bover-?priced\b|\bto+ expensive\b|\bnot worth (the )?(price|money|\$)"
++                        r"|\bnot worth (a|one) (penny|cent|dime|dollar|buck)\b|\b(aaa|triple[- ]?a|full)[- ](game )?price\b"
++                        # A price amount counts only in complaint context, not as a neutral mention.
++                        r"|\bwaste of (\$|€|£)? ?\d+|\bhundreds of (dollars|dollers|euros|bucks)\b"
++                        r"|\b(pay|paid|paying|spend|spent|spending|costs?|charg(e|es|ed|ing))\b[^.!?]{0,25}?"
++                        r"((\$|€|£) ?\d+|\b\d+ ?(€|£|euros?|dollars?|dollers?|bucks|usd)(?!\w))"
++                        r"|((\$|€|£) ?\d+|\b\d+ ?(€|£|euros?|dollars?|dollers?|bucks|usd))(?!\w) (game\b|(for|on) (a|an|the|this|that|some) "
++                        r"|((gear|dlc|season|annual) )?(packs?|bundles?|skins?|pass(es)?|dlcs?|expansions?|editions?|keys?)\b)"
+                         r"|\$ ?\d+ (for (a|one) )?(skins?|bundles?|cosmetics?|battle ?pass)\b"
+                         r"|\b(skins?|bundles?|cosmetics?) (cost|costs|for) (\$|€|£)? ?\d+", False),
+         ("money_store", r"\bbattle ?pass(es)?\b|\b(fifa|apex|r6) (points|coins|credits)\b|\bpack (odds|weight)\b"
+-                        r"|\b(paywall|pay ?wall)(ed|s)?\b", True),
++                        r"|\b(paywall|pay ?wall)(ed|s)?\b|\bpremium pass(es)?\b", True),
++        # Content behind a purchase. Not negatable: "without buying" is the complaint.
++        ("money_paywall", r"\bwithout (buying|paying|purchasing|having to (buy|pay))\b|\bpay through the nose\b"
++                          r"|\blocked behind (a )?(pay ?wall|dlcs?|expansions?)\b|\b(are|is) (all |mostly |paid )?dlcs?\b",
++         False),
+     ],
+ }
+ 
+diff --git a/tests/test_labels.py b/tests/test_labels.py
+index 2f341a1..2c2f959 100644
+--- a/tests/test_labels.py
++++ b/tests/test_labels.py
+@@ -38,6 +38,27 @@ CASES = [
+     ("i get 40fps on low settings", {"performance"}),
+     ("my fps tanks after an hour", {"performance"}),
+     ("no fps drops at all, just a boring game", set()),
++    # rules_v3: launch failures and error messages
++    ("The game would not launch after I bought it", {"crash"}),
++    ("didn't launch even once", {"crash"}),
++    ("it won't even start most days", {"crash"}),
++    ("can't start a match, queue times are endless", {"match_server"}),   # a match, not the game
++    ("keeps giving me error codes", {"crash"}),
++    ("update error every single time", {"crash"}),
++    ("lauch problems since the patch", {"crash"}),
++    # rules_v3: performance and server wording
++    ("please optimize the game", {"performance"}),
++    ("runs bad on every setting", {"performance"}),
++    ("worst machmaking I have seen", {"match_server"}),
++    ("it matches me against players far above my rank", {"match_server"}),
++    ("cannot reconnect to my ranked game", {"match_server"}),
++    ("it keeps kicking me from the match", {"match_server"}),
++    # rules_v3: paywalls and price complaints (a neutral price mention stays unlabeled, see above)
++    ("waste of 70 dollars", {"monetization"}),
++    ("paid $60 for a broken game", {"monetization"}),
++    ("you can't play the raids without buying the expansion", {"monetization"}),
++    ("AAA price for an unfinished game", {"monetization"}),
++    ("not worth a penny", {"monetization"}),
+ ]
+ 
+ 
+-- 
+2.43.0
+
