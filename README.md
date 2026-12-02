@@ -78,7 +78,7 @@ Add `LOG=1` to a measured run to append its timings to `docs/scale_log.md`. Each
 make clean-reviews     # reviews_clean for the chosen games -> data/staging/reviews_clean/
 make label-sample      # hand-labeling sample -> data/samples/ (see docs/labeling_guide.md)
 make labels            # rule labels for English negatives -> data/staging/review_labels/
-make label-eval GOLD=data/samples/label_gold_226.csv   # rules vs hand labels: precision, recall, F1
+make label-eval GOLD=labels/label_gold_226.csv         # rules vs hand labels: precision, recall, F1
 make daily             # daily_negative (+ daily_category with LABELS=path LABEL_VERSION=v)
 make features LABEL_VERSION=v   # forecast_features + feature_manifest.json
 make baselines         # persistence and rolling-28 forecasts + MAE
@@ -106,7 +106,7 @@ The final bundle comes from a fresh clone of `main`, in this order. The games ar
 ```bash
 make setup && make test
 make download                                  # skip if data/raw/ already holds the snapshot (see below)
-make pipeline LABEL_VERSION=rules_v2 LOG=1     # clean -> labels -> daily -> features -> baselines -> checks
+make pipeline LABEL_VERSION=rules_v2           # clean -> labels -> daily -> features -> baselines -> checks
 make alerts LABEL_VERSION=rules_v2             # alert counts and threshold sensitivity (validation only)
 make train LABEL_VERSION=rules_v2              # gbt_v2, MLflow run, model bundle
 make publish                                   # 58 checks, then data/published/ with manifest.json
@@ -114,8 +114,8 @@ make publish                                   # 58 checks, then data/published/
 
 - Don't add `TEST=1` to `make alerts` or `make train` here. The test period is scored once, after the methodology freeze.
 - `make publish` comes last, so the bundle includes the model and the alert files. `make pipeline ... PUBLISH=1` alone publishes before training.
-- `LOG=1` adds rows to `docs/scale_log.md`, so the code counts as changed and the manifest records `dirty: true`. To keep it clean, run `git stash` before `make alerts` and `git stash pop` after `make publish`.
-- To reuse a snapshot you've already downloaded in another clone, link it instead of downloading 22 GB again: `mkdir -p data && ln -s /path/to/other/clone/data/raw data/raw`. Both point to the same pinned snapshot.
+- To record timings, add `LOG=1` to `make pipeline`. It adds rows to `docs/scale_log.md`, so the code counts as changed and the manifest records `dirty: true`. To keep it clean, run `git stash` before `make alerts` and `git stash pop` after `make publish`.
+- To reuse a snapshot you've already downloaded in another clone, link it instead of downloading ~23.5 GB again: `mkdir -p data && ln -s /path/to/other/clone/data/raw data/raw`. Both point to the same pinned snapshot.
 
 On a MacBook Air (Spark `local[8]`, 8 GB driver memory), the whole sequence takes about two minutes after setup: pipeline 33 s, alerts 4 s, train 74 s, publish 9 s.
 
@@ -162,7 +162,7 @@ How dates, the strict cohort and gap days are handled is in [`docs/temporal_poli
 
 ### Orchestration
 
-`make pipeline` is the orchestration: one command runs every step in order, each step overwrites its own output, so a rerun gives the same tables, and nothing is published unless every quality check passes. Reproducibility comes from the pinned dataset snapshot, `uv.lock`, the generated manifests (`manifest.json`, `feature_manifest.json`, `model_manifest.json`) and the MLflow run for each model. We don't use Airflow, Snowflake or dbt: this is a batch project on one fixed snapshot, so there's nothing to schedule and the tables are small enough for local Parquet. A live review feed with daily runs would be the point to add a scheduler and a warehouse.
+`make pipeline` is the orchestration: one command runs every data step in order, and `make alerts`, `make train` and `make publish` follow (see step 5 above). Each step overwrites its own output, so a rerun gives the same tables, and nothing is published unless every quality check passes. Reproducibility comes from the pinned dataset snapshot, `uv.lock`, the generated manifests (`manifest.json`, `feature_manifest.json`, `model_manifest.json`) and the MLflow run for each model. We don't use Airflow, Snowflake or dbt: this is a batch project on one fixed snapshot, so there's nothing to schedule and the tables are small enough for local Parquet. A live review feed with daily runs would be the point to add a scheduler and a warehouse.
 
 ### Data quality
 
