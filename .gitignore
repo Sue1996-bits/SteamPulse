@@ -29,15 +29,8 @@ keys/
 *.p8
 profiles.yml
 
-# dbt
-dbt/target/
-dbt/logs/
-dbt/dbt_packages/
-
-# Airflow
+# Logs
 logs/
-airflow.db
-airflow-webserver.pid
 
 # Editors / OS
 .DS_Store
